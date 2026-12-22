@@ -1,0 +1,8 @@
+{
+  "name": "WakeMoog XY Modular",
+  "short_name": "WakeMoog",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#17130f",
+  "theme_color": "#17130f"
+}
