@@ -38,7 +38,12 @@ document.querySelector("#app").innerHTML = `
     <header class="topbar">
       <div class="brand"><span class="brand-mark">W</span><div><strong>WAKEMOOG</strong><small>XY-16 MODULAR</small></div></div>
       <div class="transport">
-        <button id="power" class="led-button"><i></i>POWER</button>
+        <div class="voice-mode" id="voiceMode" aria-label="Voice mode">
+          <button data-voice-mode="mono" aria-pressed="false">MONO</button>
+          <button data-voice-mode="poly" class="active" aria-pressed="true">POLY</button>
+        </div>
+        <button id="initAudio" class="led-button"><i></i>INIT AUDIO</button>
+        <span id="audioStatus" class="audio-status" role="status">DRIVER OFF</span>
         <button id="play" class="transport-button">▶ PLAY</button>
         <button id="stop" class="transport-button">■ STOP</button>
         <button id="reset" class="transport-button">↺ RESET</button>
@@ -184,7 +189,7 @@ function applyControl(el) {
   if (name === "vco2-coarse") engine.setVCO2({ coarse: value });
   if (name === "vco2-fine") engine.setVCO2({ fine: value });
   if (name === "vco2-level") engine.setVCO2({ level: value });
-  if (name === "fm") engine.syncConnection.gain.value = value;
+  if (name === "fm") engine.voices.forEach((voice) => { voice.syncConnection.gain.value = value; });
   if (name === "noise-level") engine.setNoiseLevel(value);
   if (name === "sh-rate") engine.startSampleHold(value, Number(document.querySelector('[data-name="sh-lag"]').dataset.value), false);
   if (name === "sh-lag") engine.startSampleHold(Number(document.querySelector('[data-name="sh-rate"]').dataset.value), value, false);
@@ -210,7 +215,9 @@ function applyControl(el) {
 async function ensureStarted() {
   await engine.start();
   applyAllControls();
-  document.querySelector("#power").classList.add("on");
+  document.querySelector("#initAudio").classList.add("on");
+  document.querySelector("#audioStatus").textContent = "DRIVER READY";
+  document.querySelector("#audioStatus").classList.add("ready");
   drawEnvelope();
 }
 
@@ -234,15 +241,35 @@ function updateXY() {
   });
 }
 
-document.querySelector("#power").addEventListener("click", ensureStarted);
+document.querySelector("#initAudio").addEventListener("click", async () => {
+  const status = document.querySelector("#audioStatus");
+  status.textContent = "INITIALIZING…";
+  status.classList.remove("ready", "error");
+  try {
+    await ensureStarted();
+  } catch (error) {
+    status.textContent = `DRIVER ERROR: ${error instanceof Error ? error.message : String(error)}`;
+    status.classList.add("error");
+  }
+});
+
+document.querySelectorAll("[data-voice-mode]").forEach((button) => button.addEventListener("click", () => {
+  const mode = button.dataset.voiceMode;
+  engine.setMode(mode);
+  document.querySelectorAll("[data-voice-mode]").forEach((option) => {
+    const active = option === button;
+    option.classList.toggle("active", active);
+    option.setAttribute("aria-pressed", String(active));
+  });
+}));
 
 document.querySelectorAll(".wave-buttons button").forEach((button) => {
   button.addEventListener("click", async () => {
     await ensureStarted();
     button.parentElement.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
     button.classList.add("active");
-    const vco = button.parentElement.dataset.wave === "vco1" ? engine.osc1 : engine.osc2;
-    engine.setWaveform(vco, button.dataset.value);
+    const oscillator = button.parentElement.dataset.wave === "vco1" ? "osc1" : "osc2";
+    engine.voices.forEach((voice) => engine.setWaveform(voice[oscillator], button.dataset.value));
   });
 });
 
@@ -263,7 +290,9 @@ document.querySelectorAll(".lfo-waves button").forEach((button) => button.addEve
 document.querySelector("#lfo-target").addEventListener("change", (event) => engine.routeLFODestination(event.target.value));
 document.querySelector("#vco1-octave").addEventListener("change", (event) => engine.setVCO1({ octave: Number(event.target.value) }));
 document.querySelector("#vco2-octave").addEventListener("change", (event) => engine.setVCO2({ octave: Number(event.target.value) }));
-document.querySelector("#sync").addEventListener("change", (event) => { engine.syncConnection.gain.value = event.target.checked ? 1 : 0; });
+document.querySelector("#sync").addEventListener("change", (event) => {
+  engine.voices.forEach((voice) => { voice.syncConnection.gain.value = event.target.checked ? 1 : 0; });
+});
 
 document.querySelector("#gateMode").addEventListener("click", () => {
   document.querySelector("#gateMode").classList.add("active");
@@ -361,18 +390,26 @@ Object.entries(keyboardMap).forEach(([key, midi]) => {
   el.addEventListener("pointerdown", async (event) => {
     await ensureStarted();
     el.setPointerCapture(event.pointerId);
-    engine.noteOn(midi);
+    const noteId = `pointer-${event.pointerId}`;
+    el.dataset.noteId = noteId;
+    engine.noteOn(midi, 100, noteId);
   });
-  el.addEventListener("pointerup", () => engine.noteOff());
+  const releasePointerNote = () => {
+    if (!el.dataset.noteId) return;
+    engine.noteOff(el.dataset.noteId);
+    delete el.dataset.noteId;
+  };
+  el.addEventListener("pointerup", releasePointerNote);
+  el.addEventListener("pointercancel", releasePointerNote);
   keyboard.appendChild(el);
 });
 window.addEventListener("keydown", async (event) => {
-  if (event.repeat || !keyboardMap[event.key]) return;
+  if (event.repeat || !keyboardMap[event.key] || event.target.matches("input, select, textarea, button, [contenteditable=true]")) return;
   await ensureStarted();
-  engine.noteOn(keyboardMap[event.key]);
+  engine.noteOn(keyboardMap[event.key], 100, `keyboard-${event.key}`);
 });
 window.addEventListener("keyup", (event) => {
-  if (keyboardMap[event.key]) engine.noteOff();
+  if (keyboardMap[event.key]) engine.noteOff(`keyboard-${event.key}`);
 });
 
 function drawEnvelope() {

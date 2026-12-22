@@ -15,6 +15,11 @@ button { cursor: pointer; }
 .brand strong { display:block; letter-spacing:.16em;font-size:18px;color:#f3dfc1 }
 .brand small { letter-spacing:.25em;color:#9f7954 }
 .transport { display:flex; gap:6px; }
+.voice-mode{display:flex;height:34px;padding:3px;border:1px solid #594936;border-radius:3px;background:#14120f;box-shadow:inset 0 1px 5px #050505}
+.voice-mode button{min-width:48px;border:0;background:transparent;color:#897d6a;font-size:9px;letter-spacing:.08em}
+.voice-mode button.active{color:#ffc16b;background:#563820;box-shadow:0 0 8px #7f431d inset}
+.audio-status{max-width:145px;overflow:hidden;color:#927f65;font:9px/1.2 monospace;letter-spacing:.04em}
+.audio-status.ready{color:#8fbd68}.audio-status.error{color:#f07c53}
 .transport-button,.led-button { height:38px;padding:0 12px;border:1px solid #594936;border-radius:3px;background:#24201b;color:#cbbb9f;box-shadow:inset 0 1px #6d604f, 0 3px #080706; }
 .transport-button.active { color:#ffc15c;border-color:#b87932;box-shadow:0 0 12px #a84b17 inset,0 2px #080706; }
 .led-button i { display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:50%;background:#4b3325;box-shadow:inset 0 1px 2px #000; }

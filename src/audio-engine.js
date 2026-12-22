@@ -1,4 +1,4 @@
-import { clamp, midiToFrequency, semitoneRatio, createPeriodicWave } from "./utils.js";
+import { clamp, midiToFrequency, createPeriodicWave } from "./utils.js";
 import { XYFilter } from "./filter.js";
 import { Sequencer } from "./sequencer.js";
 
@@ -6,6 +6,10 @@ export class AudioEngine {
   constructor() {
     this.context = null;
     this.started = false;
+    this.mode = "poly";
+    this.noteAssignments = new Map();
+    this.monoNotes = [];
+    this.noteSerial = 0;
     this.sequencer = new Sequencer((step, data) => {
       if (this.started) this.stepNote(step, data);
       this.dispatch("step", step);
@@ -18,8 +22,16 @@ export class AudioEngine {
       return;
     }
     this.context = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
-    this.started = true;
-    this.build();
+    try {
+      this.build();
+      await this.context.resume();
+      this.started = true;
+    } catch (error) {
+      const failedContext = this.context;
+      this.context = null;
+      await failedContext.close();
+      throw error;
+    }
   }
 
   build() {
@@ -36,20 +48,15 @@ export class AudioEngine {
     this.vca.gain.value = 0.7;
     this.vca.connect(this.master);
 
-    this.osc1 = this.createVCO();
-    this.osc2 = this.createVCO();
-    this.syncConnection = ctx.createGain();
-    this.syncConnection.gain.value = 1;
-    this.osc1.osc.connect(this.syncConnection);
-    this.syncConnection.connect(this.osc2.osc.frequency);
-
     this.vcoMix = ctx.createGain();
     this.level1 = ctx.createGain();
     this.level2 = ctx.createGain();
     this.level1.gain.value = 0.5;
     this.level2.gain.value = 0.5;
-    this.osc1.output.connect(this.level1).connect(this.vcoMix);
-    this.osc2.output.connect(this.level2).connect(this.vcoMix);
+    this.voices = Array.from({ length: 8 }, (_, index) => this.createVoice(index));
+    this.osc1 = this.voices[0].osc1;
+    this.osc2 = this.voices[0].osc2;
+    this.syncConnection = this.voices[0].syncConnection;
 
     this.noise = this.createNoise();
     this.noiseGain = ctx.createGain();
@@ -116,6 +123,26 @@ export class AudioEngine {
     osc.connect(output);
     osc.start();
     return { osc, output, coarse: 0, fine: 0, octave: 0, waveform: "saw" };
+  }
+
+  createVoice(index) {
+    const ctx = this.context;
+    const osc1 = this.createVCO();
+    const osc2 = this.createVCO();
+    const syncConnection = ctx.createGain();
+    syncConnection.gain.value = 1;
+    osc1.osc.connect(syncConnection);
+    syncConnection.connect(osc2.osc.frequency);
+    const mix = ctx.createGain();
+    const envelope = ctx.createGain();
+    envelope.gain.value = 0;
+    osc1.output.connect(mix);
+    osc2.output.connect(mix);
+    mix.connect(envelope).connect(this.vcoMix);
+    return {
+      index, osc1, osc2, syncConnection, envelope,
+      noteIds: new Set(), currentNoteId: null, midi: null, velocity: 1, startedAt: 0
+    };
   }
 
   createNoise() {
@@ -196,11 +223,11 @@ export class AudioEngine {
   }
 
   setVCO1(p) {
-    this.applyVCO(this.osc1, p);
+    this.voices.forEach((voice) => this.applyVCO(voice.osc1, p));
   }
 
   setVCO2(p) {
-    this.applyVCO(this.osc2, p);
+    this.voices.forEach((voice) => this.applyVCO(voice.osc2, p));
   }
 
   applyVCO(vco, p) {
@@ -208,11 +235,16 @@ export class AudioEngine {
     vco.coarse = Number(p.coarse ?? vco.coarse);
     vco.fine = Number(p.fine ?? vco.fine);
     vco.octave = Number(p.octave ?? vco.octave);
-    const base = midiToFrequency(48 + vco.coarse + vco.octave * 12);
-    const cents = vco.fine;
-    vco.osc.frequency.setTargetAtTime(base * 2 ** (cents / 1200), this.context.currentTime, 0.01);
+    this.tuneVCO(vco, vco.midi ?? 48);
     if (p.level !== undefined) vco.output.gain.setTargetAtTime(p.level, this.context.currentTime, 0.01);
     if (p.waveform) this.setWaveform(vco, p.waveform, p.pwm);
+  }
+
+  tuneVCO(vco, midi) {
+    vco.midi = midi;
+    const tunedMidi = midi + vco.coarse + vco.octave * 12 + vco.fine / 100;
+    const frequency = midiToFrequency(tunedMidi);
+    vco.osc.frequency.setTargetAtTime(frequency, this.context.currentTime, 0.01);
   }
 
   setWaveform(vco, waveform, pwm = 0.5) {
@@ -225,40 +257,151 @@ export class AudioEngine {
   }
 
   setPWM(value) {
-    this.setWaveform(this.osc1, "square", value);
+    this.voices.forEach((voice) => this.setWaveform(voice.osc1, voice.osc1.waveform, value));
   }
 
   setVCOFrequency(vco, frequency) {
     vco.osc.frequency.setTargetAtTime(clamp(frequency, 20, 5000), this.context.currentTime, 0.01);
   }
 
-  noteOn(midi, velocity = 100) {
-    const frequency = midiToFrequency(midi);
-    this.setVCOFrequency(this.osc1, frequency);
-    this.setVCOFrequency(this.osc2, frequency);
-    this.triggerEnvelope(velocity / 127);
+  setMode(mode) {
+    if (mode !== "mono" && mode !== "poly") throw new RangeError(`Unsupported voice mode: ${mode}`);
+    if (mode === this.mode) return;
+    if (!this.voices) {
+      this.mode = mode;
+      this.dispatch("mode", mode);
+      return;
+    }
+
+    if (mode === "mono") {
+      const active = this.voices.filter((voice) => voice.noteIds.size > 0)
+        .sort((a, b) => b.startedAt - a.startedAt)[0];
+      this.voices.filter((voice) => voice !== active).forEach((voice) => {
+        this.releaseEnvelope(voice);
+        voice.noteIds.forEach((id) => this.noteAssignments.delete(id));
+        voice.noteIds.clear();
+        voice.midi = null;
+      });
+      this.monoNotes = [];
+      if (active) {
+        const latestId = [...active.noteIds].at(-1);
+        const latestMidi = active.midi;
+        const latestVelocity = active.velocity;
+        this.voices.filter((voice) => voice !== this.voices[0]).forEach((voice) => {
+          if (voice === active) return;
+          voice.envelope.gain.setTargetAtTime(0, this.context.currentTime, 0.01);
+        });
+        if (active !== this.voices[0]) {
+          this.voices[0].noteIds = active.noteIds;
+          this.voices[0].midi = latestMidi;
+          this.voices[0].velocity = latestVelocity;
+          this.voices[0].startedAt = active.startedAt;
+          active.noteIds = new Set();
+          active.midi = null;
+          active.envelope.gain.setTargetAtTime(0, this.context.currentTime, 0.01);
+        }
+        this.voices[0].noteIds.forEach((id) => this.noteAssignments.set(id, 0));
+        if (latestId !== undefined) {
+          this.monoNotes.push({ id: latestId, midi: latestMidi, velocity: latestVelocity });
+          this.startVoice(this.voices[0], latestMidi, latestVelocity, latestId);
+        }
+      }
+    } else {
+      const current = this.monoNotes.at(-1);
+      this.voices[0].noteIds.clear();
+      this.monoNotes = current ? [current] : [];
+      this.noteAssignments.clear();
+      if (current) {
+        this.voices[0].noteIds.add(current.id);
+        this.noteAssignments.set(current.id, 0);
+        this.voices[0].currentNoteId = current.id;
+      }
+    }
+
+    this.mode = mode;
+    this.dispatch("mode", mode);
   }
 
-  noteOff() {
-    this.releaseEnvelope();
+  noteOn(midi, velocity = 100, noteId = `note-${++this.noteSerial}`) {
+    if (!this.context) return null;
+    velocity = clamp(velocity, 0, 127) / 127;
+    if (this.mode === "mono") {
+      this.monoNotes = this.monoNotes.filter((note) => note.id !== noteId);
+      this.monoNotes.push({ id: noteId, midi, velocity });
+      const voice = this.voices[0];
+      voice.noteIds.add(noteId);
+      this.noteAssignments.set(noteId, 0);
+      this.startVoice(voice, midi, velocity, noteId);
+      return noteId;
+    }
+
+    const voice = this.voices.find((candidate) => candidate.noteIds.size === 0)
+      ?? this.voices.reduce((oldest, candidate) => candidate.startedAt < oldest.startedAt ? candidate : oldest);
+    voice.noteIds.forEach((id) => this.noteAssignments.delete(id));
+    voice.noteIds.clear();
+    voice.noteIds.add(noteId);
+    this.noteAssignments.set(noteId, voice.index);
+    this.startVoice(voice, midi, velocity, noteId);
+    return noteId;
   }
 
-  triggerEnvelope(velocity = 1) {
+  startVoice(voice, midi, velocity, noteId) {
+    voice.midi = midi;
+    voice.velocity = velocity;
+    voice.currentNoteId = noteId;
+    voice.startedAt = performance.now();
+    [voice.osc1, voice.osc2].forEach((vco) => this.tuneVCO(vco, midi));
+    this.triggerEnvelope(voice, velocity);
+  }
+
+  noteOff(noteId) {
+    if (this.mode === "mono") {
+      this.monoNotes = this.monoNotes.filter((note) => note.id !== noteId);
+      this.noteAssignments.delete(noteId);
+      const voice = this.voices[0];
+      voice.noteIds.delete(noteId);
+      const next = this.monoNotes.at(-1);
+      if (next && noteId === voice.currentNoteId) {
+        voice.noteIds.add(next.id);
+        this.noteAssignments.set(next.id, 0);
+        this.startVoice(voice, next.midi, next.velocity, next.id);
+      } else if (!next) {
+        voice.midi = null;
+        voice.currentNoteId = null;
+        this.releaseEnvelope(voice);
+      }
+      return;
+    }
+
+    const index = this.noteAssignments.get(noteId);
+    if (index === undefined) return;
+    this.noteAssignments.delete(noteId);
+    const voice = this.voices[index];
+    voice.noteIds.delete(noteId);
+    if (voice.noteIds.size === 0) {
+      voice.midi = null;
+      voice.currentNoteId = null;
+      this.releaseEnvelope(voice);
+    }
+  }
+
+  triggerEnvelope(voice, velocity = 1) {
     if (!this.context) return;
     const now = this.context.currentTime;
-    const env = this.vca.gain;
+    const env = voice.envelope.gain;
     env.cancelScheduledValues(now);
     env.setValueAtTime(0.0001, now);
     env.linearRampToValueAtTime(velocity, now + this.attack);
     env.linearRampToValueAtTime(this.sustain * velocity, now + this.attack + this.decay);
   }
 
-  releaseEnvelope() {
+  releaseEnvelope(voice) {
     if (!this.context) return;
     const now = this.context.currentTime;
-    this.vca.gain.cancelScheduledValues(now);
-    this.vca.gain.setValueAtTime(Math.max(this.vca.gain.value, 0.0001), now);
-    this.vca.gain.exponentialRampToValueAtTime(0.0001, now + this.release);
+    const env = voice.envelope.gain;
+    env.cancelScheduledValues(now);
+    env.setValueAtTime(Math.max(env.value, 0.0001), now);
+    env.exponentialRampToValueAtTime(0.0001, now + this.release);
   }
 
   setEnvelope({ attack, decay, sustain, release, mode }) {
@@ -303,8 +446,10 @@ export class AudioEngine {
   routeLFODestination(destination) {
     this.lfoGain.disconnect();
     if (destination === "pitch") {
-      this.lfoGain.connect(this.osc1.osc.detune);
-      this.lfoGain.connect(this.osc2.osc.detune);
+      this.voices.forEach(({ osc1, osc2 }) => {
+        this.lfoGain.connect(osc1.osc.detune);
+        this.lfoGain.connect(osc2.osc.detune);
+      });
     } else if (destination === "pwm") {
       // PWM is applied as a periodic wave approximation; route only to VCO 1
       // without changing the oscillator's audio-rate gain and introducing clicks.
@@ -365,7 +510,7 @@ export class AudioEngine {
     if (!this.context) return;
     this.shValue = Math.random();
     const slew = 0.005 + (this.shLag ?? 0.1) * 0.5;
-    this.osc2.osc.detune.setTargetAtTime((this.shValue - 0.5) * 1200, this.context.currentTime, slew);
+    this.voices.forEach(({ osc2 }) => osc2.osc.detune.setTargetAtTime((this.shValue - 0.5) * 1200, this.context.currentTime, slew));
   }
 
   startSequencer(bpm) {
@@ -385,11 +530,15 @@ export class AudioEngine {
   }
 
   stepNote(step, data) {
-    this.noteOn(data.note, data.velocity);
+    if (this.activeSequenceNote) this.noteOff(this.activeSequenceNote);
+    const noteId = `sequencer-${step}`;
+    this.noteOn(data.note, data.velocity, noteId);
     const gateMs = clamp(data.gate, 0, 100) * 6;
     clearTimeout(this.gateTimer);
+    this.activeSequenceNote = noteId;
     this.gateTimer = setTimeout(() => {
-      if (this.envelopeMode !== "gate") this.releaseEnvelope();
+      this.noteOff(noteId);
+      if (this.activeSequenceNote === noteId) this.activeSequenceNote = null;
     }, gateMs);
   }
 
