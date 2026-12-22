@@ -42,7 +42,9 @@ document.querySelector("#app").innerHTML = `
           <button data-voice-mode="mono" aria-pressed="false">MONO</button>
           <button data-voice-mode="poly" class="active" aria-pressed="true">POLY</button>
         </div>
+        <button id="power" class="led-button power-button"><i></i>POWER OFF</button>
         <button id="initAudio" class="led-button"><i></i>INIT AUDIO</button>
+        <button id="panic" class="panic-button" title="Stop all voices and reset Web Audio note state">⚠ PANIC</button>
         <span id="audioStatus" class="audio-status" role="status">DRIVER OFF</span>
         <button id="play" class="transport-button">▶ PLAY</button>
         <button id="stop" class="transport-button">■ STOP</button>
@@ -218,7 +220,22 @@ async function ensureStarted() {
   document.querySelector("#initAudio").classList.add("on");
   document.querySelector("#audioStatus").textContent = "DRIVER READY";
   document.querySelector("#audioStatus").classList.add("ready");
+  document.querySelector("#audioStatus").classList.remove("error");
+  updatePowerButton();
   drawEnvelope();
+}
+
+function updatePowerButton() {
+  const button = document.querySelector("#power");
+  const powered = engine.powered;
+  button.classList.toggle("on", powered);
+  button.setAttribute("aria-pressed", String(powered));
+  button.innerHTML = `<i></i>POWER ${powered ? "ON" : "OFF"}`;
+  document.querySelector("#audioStatus").textContent = engine.started
+    ? powered ? "DRIVER READY" : "DRIVER SUSPENDED"
+    : "DRIVER OFF";
+  document.querySelector("#audioStatus").classList.toggle("ready", engine.started);
+  document.querySelector("#audioStatus").classList.remove("error");
 }
 
 function applyAllControls() {
@@ -251,6 +268,38 @@ document.querySelector("#initAudio").addEventListener("click", async () => {
     status.textContent = `DRIVER ERROR: ${error instanceof Error ? error.message : String(error)}`;
     status.classList.add("error");
   }
+});
+
+document.querySelector("#power").addEventListener("click", async () => {
+  const status = document.querySelector("#audioStatus");
+  try {
+    if (engine.powered) {
+      await engine.setPower(false);
+      updatePowerButton();
+    } else {
+      status.textContent = "POWERING ON…";
+      await ensureStarted();
+    }
+  } catch (error) {
+    status.textContent = `AUDIO ERROR: ${error instanceof Error ? error.message : String(error)}`;
+    status.classList.add("error");
+  }
+});
+
+document.querySelector("#panic").addEventListener("click", () => {
+  engine.panic();
+  document.querySelector("#play").classList.remove("active");
+  document.querySelector("#gateLed").classList.remove("on");
+  seqGrid.querySelectorAll(".seq-step").forEach((el) => el.classList.remove("current"));
+  document.querySelector("#panic").classList.add("active");
+  setTimeout(() => document.querySelector("#panic").classList.remove("active"), 180);
+});
+
+window.addEventListener("wakemoog:power", updatePowerButton);
+window.addEventListener("wakemoog:panic", () => {
+  document.querySelector("#play").classList.remove("active");
+  document.querySelector("#gateLed").classList.remove("on");
+  seqGrid.querySelectorAll(".seq-step").forEach((el) => el.classList.remove("current"));
 });
 
 document.querySelectorAll("[data-voice-mode]").forEach((button) => button.addEventListener("click", () => {

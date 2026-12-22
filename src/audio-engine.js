@@ -6,6 +6,7 @@ export class AudioEngine {
   constructor() {
     this.context = null;
     this.started = false;
+    this.powered = false;
     this.mode = "poly";
     this.noteAssignments = new Map();
     this.monoNotes = [];
@@ -16,9 +17,60 @@ export class AudioEngine {
     });
   }
 
+  async setPower(enabled) {
+    if (enabled) {
+      await this.start();
+      this.powered = true;
+      this.panicGate.gain.cancelScheduledValues(this.context.currentTime);
+      this.panicGate.gain.setValueAtTime(1, this.context.currentTime);
+      return;
+    }
+
+    this.powered = false;
+    this.panic();
+    if (this.context && this.context.state !== "closed") await this.context.suspend();
+    this.dispatch("power", false);
+  }
+
+  panic() {
+    if (!this.context || !this.started) return;
+
+    const now = this.context.currentTime;
+    clearTimeout(this.gateTimer);
+    this.gateTimer = null;
+    this.activeSequenceNote = null;
+    this.stopSequencer();
+    this.resetSequencer();
+    this.stopSampleHold();
+    this.noteAssignments.clear();
+    this.monoNotes.length = 0;
+
+    this.panicGate.gain.cancelScheduledValues(now);
+    this.panicGate.gain.setValueAtTime(this.panicGate.gain.value, now);
+    this.panicGate.gain.linearRampToValueAtTime(0, now + 0.005);
+    this.panicGate.gain.setValueAtTime(0, now + 0.04);
+    this.panicGate.gain.linearRampToValueAtTime(1, now + 0.06);
+    this.voices.forEach((voice) => {
+      const gain = voice.envelope.gain;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(0, now);
+      voice.noteIds.clear();
+      voice.currentNoteId = null;
+      voice.midi = null;
+      [voice.osc1, voice.osc2].forEach((vco) => {
+        vco.osc.detune.cancelScheduledValues(now);
+        vco.osc.detune.setValueAtTime(0, now);
+      });
+    });
+
+    this.dispatch("panic");
+  }
+
   async start() {
     if (this.started) {
       await this.context.resume();
+      this.powered = true;
+      this.dispatch("power", true);
       return;
     }
     this.context = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
@@ -26,6 +78,7 @@ export class AudioEngine {
       this.build();
       await this.context.resume();
       this.started = true;
+      this.powered = true;
     } catch (error) {
       const failedContext = this.context;
       this.context = null;
@@ -42,7 +95,9 @@ export class AudioEngine {
     this.compressor = ctx.createDynamicsCompressor();
     this.compressor.threshold.value = -12;
     this.compressor.ratio.value = 4;
-    this.master.connect(this.compressor).connect(ctx.destination);
+    this.panicGate = ctx.createGain();
+    this.panicGate.gain.value = 1;
+    this.master.connect(this.panicGate).connect(this.compressor).connect(ctx.destination);
 
     this.vca = ctx.createGain();
     this.vca.gain.value = 0.7;
@@ -504,6 +559,7 @@ export class AudioEngine {
 
   stopSampleHold() {
     if (this.shTimer) clearInterval(this.shTimer);
+    this.shTimer = null;
   }
 
   sampleHold() {
